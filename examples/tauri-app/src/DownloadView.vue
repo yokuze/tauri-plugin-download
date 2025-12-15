@@ -2,65 +2,129 @@
    <div class="download-item">
       <div class="item-header">
          <h3 class="item-name">{{ download?.key }}</h3>
-         <div class="item-actions" v-if="!(isCancelled || isCompleted)">
-            <button class="btn start-btn" type="button" @click="startDownload" v-if="canStart">Start</button>
-            <button class="btn cancel-btn" type="button" @click="cancelDownload" v-if="canCancel">Cancel</button>
-            <button class="btn pause-btn" type="button" @click="pauseDownload" v-if="canPause">Pause</button>
-            <button class="btn resume-btn" type="button" @click="resumeDownload" v-if="canResume">Resume</button>
+         <div class="item-actions" v-if="!hasAnyActions">
+            <button class="btn start-btn" type="button" @click="doAction(DownloadAction.Start)" v-if="canStart">Start</button>
+            <button class="btn cancel-btn" type="button" @click="doAction(DownloadAction.Cancel)" v-if="canCancel">Cancel</button>
+            <button class="btn pause-btn" type="button" @click="doAction(DownloadAction.Pause)" v-if="canPause">Pause</button>
+            <button class="btn resume-btn" type="button" @click="doAction(DownloadAction.Cancel)" v-if="canResume">Resume</button>
          </div>
       </div>
       <div class="progress-bar">
          <div class="progress" :style="{ width: download.progress + '%' }" />
       </div>
-      <p class="state-text">State: {{ download.state }}</p>
+      <p class="state-text">State: {{ download.status }}</p>
    </div>
 </template>
 
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, PropType, ref } from 'vue';
-import { Download, DownloadState } from 'tauri-plugin-download';
+import { computed, onMounted, onUnmounted, ref } from 'vue';
+import {
+   hasAction,
+   hasAnyValidActions,
+   DownloadAction,
+   DownloadStatus,
+   type DownloadWithAnyStatus,
+   type Download,
+   type UnexpectedStatusesForAction,
+   type DownloadActionResponse,
+} from 'tauri-plugin-download';
 import { UnlistenFn } from '@tauri-apps/api/event';
 
-const props = defineProps({
-   model: {
-      type: Object as PropType<Download>,
-      required: true,
-   },
-});
 
-let unlisten: UnlistenFn;
+const props = defineProps<{ download: DownloadWithAnyStatus}>(),
+      currentDownload = ref<DownloadWithAnyStatus>(props.download),
+      hasAnyActions = computed(() => { return !hasAnyValidActions(currentDownload.value); }),
+      canStart = computed(() => { return hasAction(currentDownload.value, DownloadAction.Start); }),
+      canCancel = computed(() => { return hasAction(currentDownload.value, DownloadAction.Cancel); }),
+      canPause = computed(() => { return hasAction(currentDownload.value, DownloadAction.Pause); }),
+      canResume = computed(() => { return hasAction(currentDownload.value, DownloadAction.Pause); });
 
-const download = ref<Download>(props.model),
-      isCancelled = computed(() => { return download.value.state === DownloadState.CANCELLED; }),
-      isCompleted = computed(() => { return download.value.state === DownloadState.COMPLETED; }),
-      canStart = computed(() => { return download.value?.state === DownloadState.CREATED; }),
-      // eslint-disable-next-line max-len
-      canCancel = computed(() => { return [ DownloadState.CREATED, DownloadState.IN_PROGRESS, DownloadState.PAUSED ].includes(download.value.state); }),
-      canPause = computed(() => { return download.value?.state === DownloadState.IN_PROGRESS; }),
-      canResume = computed(() => { return download.value?.state === DownloadState.PAUSED; });
 
-onMounted(async () => {
-   unlisten = await props.model.listen((updated: Download) => {
-      download.value = updated;
+let unlisten: UnlistenFn | undefined;
+
+onMounted(listenToEvents);
+onUnmounted(() => { return unlisten?.(); });
+
+async function listenToEvents(): Promise<void> {
+   if (unlisten || !hasAction(currentDownload.value, DownloadAction.Listen)) {
+      return;
+   }
+   unlisten = await currentDownload.value.listen((updated) => {
+      currentDownload.value = updated;
    });
-});
-
-onUnmounted(() => { return unlisten(); });
-
-async function startDownload() {
-   await props.model.start();
 }
 
-async function cancelDownload() {
-   await props.model.cancel();
+function onError(error: Error): void {
+   console.error(error);
 }
 
-async function pauseDownload() {
-   await props.model.pause();
+type StatusHandlers<A extends DownloadAction> = Partial<{
+   [S in UnexpectedStatusesForAction<A>]: (actualState: Download<S>) => void;
+}>;
+
+type ActionHandlers = Partial<{
+   [K in DownloadAction]: StatusHandlers<K>;
+}>;
+
+const unexpectedStatusHandlers: ActionHandlers = {
+   [DownloadAction.Start]: {
+      [DownloadStatus.Cancelled]: () => {
+         // Tried to start the download but it was cancelled instead
+      },
+   },
+   [DownloadAction.Resume]: {
+      [DownloadStatus.Cancelled]: () => {
+         // Tried to start the download but it was cancelled instead
+      },
+   },
+
+   [DownloadAction.Cancel]: {
+      [DownloadStatus.Completed]: (): void => {
+         // You'll probably want to delete the file since the user wanted to cancel
+         // the download but wasn't able to before it completed
+      },
+      [DownloadStatus.InProgress]: (): void => {
+         // There was a problem cancelling the download
+      },
+   },
+
+   [DownloadAction.Pause]: {
+      [DownloadStatus.InProgress]: (): void => {
+         // There was a problem pausing the download
+      },
+      [DownloadStatus.Completed]: (): void => {
+         // The user tried to pause a completed download. This probably doesn't matter as
+         // much as the other cases
+      },
+   },
+};
+
+
+function handleUnexpectedStatus(action: DownloadAction, result: DownloadActionResponse<DownloadAction>): void {
+   const handlers = action in unexpectedStatusHandlers ? unexpectedStatusHandlers[action] : undefined;
+
+   if (!handlers) {
+      return;
+   }
+
+   const download = result.download,
+         status = download.status as keyof Required<typeof handlers>;
+
+   if (download.status === status && handlers[status]) {
+      handlers[status](download);
+   }
 }
 
-async function resumeDownload() {
-   await props.model.resume();
+async function doAction<A extends Exclude<DownloadAction, DownloadAction.Listen>>(action: A): Promise<void> {
+   if (hasAction(currentDownload.value, action)) {
+      const result = await currentDownload.value[action]();
+
+      if (result.error) {
+         onError(result.error);
+      } else if (!result.isExpectedStatus) {
+         handleUnexpectedStatus(action, result as DownloadActionResponse<A>);
+      }
+   }
 }
 </script>
 

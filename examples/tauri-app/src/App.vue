@@ -17,11 +17,11 @@
       <!-- Create Download -->
       <form class="row" @submit.prevent>
          <input id="url-input" v-model="downloadURL" placeholder="https://foo.com/sample.zip">
-         <button type="button" @click="createDownload">Create</button>
+         <button type="button" @click="getDownload">Create</button>
       </form>
       <!-- Manage Downloads -->
       <div class="download-list">
-         <DownloadView v-for="download in downloads" :key="download.key" :model="download" />
+         <DownloadView v-for="download in downloads" :key="download.key" :download="download" />
       </div>
    </main>
 </template>
@@ -29,21 +29,26 @@
 <script setup lang="ts">
 import { onMounted, ref } from 'vue';
 import { appDataDir, join } from '@tauri-apps/api/path';
-import { create, list, Download } from 'tauri-plugin-download';
+import { get, list, DownloadWithAnyStatus } from 'tauri-plugin-download';
 import DownloadView from './DownloadView.vue';
 
 const downloadURL = ref(''),
-      downloads = ref<Download[]>();
+      downloads = ref<DownloadWithAnyStatus[]>();
 
 onMounted(async () => {
    downloads.value = await list();
 });
 
-async function createDownload() {
-   const key = getFilenameFromURL(downloadURL.value)!,
-         path = await join(await appDataDir(), 'downloads', key);
+async function getDownload() {
+   const key = getFilenameFromURL(downloadURL.value);
 
-   const download = await create(key, downloadURL.value, path);
+   if (!key) {
+      console.error('Could not get filename from URL', downloadURL.value);
+      return;
+   }
+
+   const path = await join(await appDataDir(), 'downloads', key),
+         download = await get(key, downloadURL.value, path);
 
    downloads.value?.push(download);
    downloadURL.value = '';
